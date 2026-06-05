@@ -16,6 +16,12 @@ class GpsProcessor(
     private var lastLocation: Location? = null
     private var isTracking = false
 
+    var lastLocationMs: Long = 0L
+        private set
+
+    fun isGpsStale(thresholdMs: Long = 10_000L): Boolean =
+        lastLocationMs > 0L && System.currentTimeMillis() - lastLocationMs > thresholdMs
+
     private val locationCallback = object : LocationCallback() {
         override fun onLocationResult(result: LocationResult) {
             result.lastLocation?.let { processLocation(it) }
@@ -63,6 +69,7 @@ class GpsProcessor(
             if (delta < 200f) totalDistance += delta
         }
         lastLocation = location
+        lastLocationMs = System.currentTimeMillis()
 
         onUpdate(smoothedSpeed, totalDistance, location.latitude, location.longitude)
     }

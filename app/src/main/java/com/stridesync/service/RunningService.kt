@@ -44,7 +44,8 @@ class RunningService : Service() {
         const val CHANNEL_ID       = "running_service"
     }
 
-    private val repo by lazy { (application as StrideSyncApplication).repository }
+    private val repo      by lazy { (application as StrideSyncApplication).repository }
+    private val userPrefs by lazy { (application as StrideSyncApplication).userPreferences }
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
 
     private lateinit var beatEngine: BeatEngine
@@ -65,6 +66,11 @@ class RunningService : Service() {
     private var paceReadings     = mutableListOf<Float>()
     private var tts: TextToSpeech? = null
     private var lastAlertTime    = 0L
+
+    // Stride length — starts from saved prefs, refined live during the run
+    private var strideLength          = 0.95f
+    private var lastCalibrationMs     = 0L   // last time we recomputed stride
+    private var lastStrideSaveMs      = 0L   // last time we persisted to DataStore
 
     override fun onCreate() {
         super.onCreate()
@@ -102,11 +108,14 @@ class RunningService : Service() {
         targetBeatMode  = runCatching { BeatMode.valueOf(beatModeStr) }.getOrDefault(BeatMode.FIXED)
         val beatStyle   = runCatching { com.stridesync.model.BeatStyle.valueOf(beatStyleStr) }.getOrDefault(com.stridesync.model.BeatStyle.SINGLE)
 
-        targetCadence   = CadenceCalculator.targetCadence(targetPace, strideLen)
+        strideLength    = strideLen
+        targetCadence   = CadenceCalculator.targetCadence(targetPace, strideLength)
         targetSpeedMs   = 1000f / targetPace
 
-        sessionStartMs  = System.currentTimeMillis()
-        pausedSecs      = 0
+        sessionStartMs     = System.currentTimeMillis()
+        pausedSecs         = 0
+        lastCalibrationMs  = 0L
+        lastStrideSaveMs   = 0L
         gpsPoints.clear()
         paceReadings.clear()
 
@@ -131,6 +140,8 @@ class RunningService : Service() {
         beatEngine.startBeat(targetCadence)
         gpsProcessor.start(gpsRate)
         cadenceCalculator.start { cad ->
+            // Stride calibration: called on every cadence update (every few seconds)
+            calibrateStride(repo.sessionState.value.distanceMeters, cadenceCalculator.totalSteps)
             repo.updateState { it.copy(currentCadenceSpm = cad, stepCount = cadenceCalculator.totalSteps) }
         }
 
@@ -141,6 +152,8 @@ class RunningService : Service() {
                 delay(1000L)
                 val elapsed = ((System.currentTimeMillis() - sessionStartMs) / 1000).toInt() - pausedSecs
                 repo.updateState { it.copy(durationSeconds = elapsed) }
+
+                applyGpsFallbackIfNeeded()
 
                 val state = repo.sessionState.value
                 if (targetBeatMode == BeatMode.ADAPTIVE && state.currentSpeedMs > 0.3f) {
@@ -199,6 +212,9 @@ class RunningService : Service() {
                 delay(1000L)
                 val elapsed = ((System.currentTimeMillis() - sessionStartMs) / 1000).toInt() - pausedSecs
                 repo.updateState { it.copy(durationSeconds = elapsed) }
+
+                applyGpsFallbackIfNeeded()
+
                 val state = repo.sessionState.value
                 if (targetBeatMode == BeatMode.ADAPTIVE && state.currentSpeedMs > 0.3f) {
                     val newBpm = CadenceCalculator.adaptiveBpm(targetCadence, targetSpeedMs, state.currentSpeedMs, sensitivity)
@@ -239,6 +255,76 @@ class RunningService : Service() {
             repo.updateState { it.copy(status = SessionStatus.IDLE, completedSessionId = savedId) }
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
+        }
+    }
+
+    // ── Stride calibration ────────────────────────────────────────────────────
+    //
+    // Every 30 s, once we have ≥ 100 steps and ≥ 100 m of GPS distance:
+    //   raw_stride = GPS_distance / step_count
+    // Validated to [0.5 m … 1.4 m], then blended with EMA (85 % old / 15 % new)
+    // so the value changes slowly and won't jump on measurement noise.
+    // Recalculates targetCadence and saves to DataStore at most once per minute.
+
+    private fun calibrateStride(distanceM: Float, steps: Int) {
+        val now = System.currentTimeMillis()
+        if (now - lastCalibrationMs < 30_000L) return   // throttle: max once per 30 s
+        if (steps < 100 || distanceM < 100f) return      // not enough data yet
+
+        val rawStride = distanceM / steps.toFloat()
+        if (rawStride !in 0.5f..1.4f) return             // outside human range → ignore
+
+        // EMA: keeps the value stable; converges after ~6–7 update cycles (~3–4 min)
+        strideLength = strideLength * 0.85f + rawStride * 0.15f
+        lastCalibrationMs = now
+
+        // Recalculate target cadence with the updated stride length
+        val targetPace = repo.sessionState.value.targetPaceSecPerKm
+        targetCadence  = CadenceCalculator.targetCadence(targetPace, strideLength)
+        repo.updateState {
+            it.copy(targetCadenceSpm = targetCadence, calibratedStrideLength = strideLength)
+        }
+
+        // Persist to DataStore at most once per minute (suspend call on IO scope)
+        if (now - lastStrideSaveMs > 60_000L) {
+            scope.launch { userPrefs.updateStrideLength(strideLength) }
+            lastStrideSaveMs = now
+        }
+    }
+
+    // ── GPS fallback via accelerometer cadence ────────────────────────────────
+    //
+    // When GPS has not delivered a fix for > 10 s but the step sensor is still
+    // counting, we can estimate current speed from:
+    //   v_est [m/s] = (cadence [SPM] / 60) × stride_length [m]
+    // This is the exact inverse of how we derive cadence from speed.
+    // The estimated speed feeds directly into the adaptive beat, so the runner
+    // still gets meaningful guidance even in tunnels, parks or dense urban areas.
+
+    private fun applyGpsFallbackIfNeeded() {
+        if (!gpsProcessor.isGpsStale()) {
+            // GPS is fresh — clear fallback flag if it was set
+            if (repo.sessionState.value.isGpsFallback) {
+                repo.updateState { it.copy(isGpsFallback = false) }
+            }
+            return
+        }
+
+        val cad = repo.sessionState.value.currentCadenceSpm
+        if (cad <= 0f) return  // step sensor silent too → nothing to estimate
+
+        val estSpeedMs = (cad / 60f) * strideLength
+        val estPace    = 1000f / estSpeedMs
+        val target     = repo.sessionState.value.targetPaceSecPerKm
+        val dev        = if (target > 0f) (estPace - target) / target else 0f
+
+        repo.updateState {
+            it.copy(
+                currentSpeedMs      = estSpeedMs,
+                currentPaceSecPerKm = estPace,
+                paceDeviationPct    = dev,
+                isGpsFallback       = true
+            )
         }
     }
 

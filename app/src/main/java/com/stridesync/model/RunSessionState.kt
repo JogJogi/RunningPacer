@@ -26,7 +26,9 @@ data class RunSessionState(
     val gpsPoints: List<Pair<Double, Double>> = emptyList(),
     val completedSessionId: Long? = null,
     val tolerancePct: Float = 0.05f,
-    val stepCount: Int = 0
+    val stepCount: Int = 0,
+    val isGpsFallback: Boolean = false,
+    val calibratedStrideLength: Float? = null
 ) {
     val paceZone: PaceZone
         get() = when {

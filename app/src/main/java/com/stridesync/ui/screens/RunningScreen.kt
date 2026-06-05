@@ -6,6 +6,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.SignalWifiOff
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -54,7 +55,7 @@ fun RunningScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Box(
                         Modifier
                             .size(8.dp)
@@ -63,16 +64,50 @@ fun RunningScreen(
                                 shape = MaterialTheme.shapes.small
                             )
                     )
-                    Spacer(Modifier.width(6.dp))
                     Text(
                         if (state.isRunning) "LIVE" else if (state.isPaused) "PAUSED" else "STOPPED",
                         style = MaterialTheme.typography.labelLarge,
                         color = if (state.isRunning) zoneColor else Color.Gray
                     )
+                    // GPS fallback badge
+                    if (state.isGpsFallback) {
+                        Surface(
+                            shape = MaterialTheme.shapes.small,
+                            color = MaterialTheme.colorScheme.errorContainer
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(3.dp)
+                            ) {
+                                Icon(
+                                    Icons.Default.SignalWifiOff,
+                                    contentDescription = "GPS lost",
+                                    modifier = Modifier.size(12.dp),
+                                    tint = MaterialTheme.colorScheme.onErrorContainer
+                                )
+                                Text(
+                                    "ACC",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onErrorContainer
+                                )
+                            }
+                        }
+                    }
                 }
                 Text(
                     formatDuration(state.durationSeconds),
                     style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold)
+                )
+            }
+
+            // Calibrated stride info (only shows once calibration has run)
+            state.calibratedStrideLength?.let { stride ->
+                Text(
+                    "Stride %.2f m (live)".format(stride),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.45f),
+                    modifier = Modifier.align(Alignment.End)
                 )
             }
 
