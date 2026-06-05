@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="ic_launcher_background">#1A1A2E</color>
+    <color name="pace_on_target">#4CAF50</color>
+    <color name="pace_slightly_off">#FF9800</color>
+    <color name="pace_way_off">#F44336</color>
+</resources>

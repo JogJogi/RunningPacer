@@ -1,0 +1,2 @@
+-keep class com.stridesync.** { *; }
+-keepattributes *Annotation*
